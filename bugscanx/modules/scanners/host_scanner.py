@@ -1,7 +1,9 @@
 import ipaddress
+import os
 from rich import print
 from bugscanx.utils.files import check_output_path, resolve_output_mode
 from bugscanx.utils.prompts import get_input, get_confirm
+from .scanners.base import derive_clean_output_path
 
 SCOPE_PREVIEW = 15
 
@@ -19,7 +21,7 @@ def read_cidrs_from_file(filepath):
                     valid_cidrs.append(line)
                 except ValueError:
                     pass
-            
+
         return valid_cidrs
     except Exception as e:
         print(f"[bold red]Error reading file: {e}[/bold red]")
@@ -33,6 +35,11 @@ def get_cidr_ranges_from_input(cidr_input):
 def parse_ports(text):
     """'80, 443,,8080' -> ['80', '443', '8080'] (spaces / empty items dropped)."""
     return [p.strip() for p in str(text).split(',') if p.strip()]
+
+
+def parse_csv_items(text):
+    """'foo, bar,,baz' -> ['foo', 'bar', 'baz']."""
+    return [item.strip() for item in str(text or '').split(',') if item.strip()]
 
 
 def get_scheme():
@@ -64,7 +71,27 @@ def get_common_inputs(input_file=None):
         validators="number",
         default="100"
     )
-    return output, threads
+    clean_path = derive_clean_output_path(output)
+    save_clean = get_confirm(
+        f" Save clean hosts-only list ({clean_path})?",
+        default=True,
+    )
+    clean_output = clean_path if save_clean else None
+
+    resume_path = f"{output}.resume"
+    resume = True
+    if os.path.isfile(resume_path):
+        use_resume = get_confirm(
+            f" Previous scan checkpoint found ({resume_path}). Resume where it left off?",
+            default=True,
+        )
+        if not use_resume:
+            try:
+                os.remove(resume_path)
+            except OSError:
+                pass
+
+    return output, threads, clean_output, resume
 
 
 def expand_hosts_file(filename):
@@ -96,7 +123,10 @@ def expand_hosts_file(filename):
         if len(domains) > SCOPE_PREVIEW:
             print(f"      [dim]... and {len(domains) - SCOPE_PREVIEW} more[/dim]")
 
-    if not get_confirm("  Find subdomains of these domains first (only scan targets you are authorised to test)?", default=True):
+    if not get_confirm(
+        "  Find subdomains of these domains first (skip if on a restricted SIM package)?",
+        default=False,
+    ):
         return filename
 
     from bugscanx.modules.scrapers.subfinder.subfinder import (
@@ -161,49 +191,81 @@ def get_input_direct(no302=False):
     filename, cidr = get_host_input()
     if filename is None and cidr is None:
         return None, None
-        
+
     port_list = parse_ports(get_input("Enter port(s)", validators="number", default="80"))
     scheme = get_scheme()
     timeout = get_input("Enter timeout", validators="number", default="3", instruction="(seconds)")
-    output, threads = get_common_inputs(filename)
+    output, threads, clean_output, resume = get_common_inputs(filename)
     method_list = get_input(
         "Select HTTP method(s)",
         input_type="choice",
-        multiselect=True, 
+        multiselect=True,
         choices=[
             "GET", "HEAD", "POST", "PUT",
             "DELETE", "OPTIONS", "TRACE", "PATCH"
         ],
         transformer=lambda result: ', '.join(result) if isinstance(result, list) else result
     )
-    
+    status_filter = get_input(
+        "Filter status codes",
+        default="",
+        instruction="(e.g. 200,101 or blank for all)",
+        mandatory=False,
+    )
+    auto_filter_isp = False
+    exclude_locations = []
+    if not no302:
+        auto_filter_isp = get_confirm(
+            " Auto-detect and exclude ISP captive-portal redirects?",
+            default=True,
+        )
+        extra_excl = get_input(
+            "Extra redirect keywords to exclude",
+            default="",
+            instruction="(comma-separated, optional)",
+            mandatory=False,
+        )
+        exclude_locations = parse_csv_items(extra_excl)
+
+    custom_host = get_input(
+        "Custom Host header",
+        default="",
+        instruction="(optional, e.g. your-vps.com)",
+        mandatory=False,
+    )
+    path = get_input(
+        "Request path",
+        default="/",
+        mandatory=False,
+    ) or "/"
+
+    common_kwargs = dict(
+        method_list=method_list,
+        port_list=port_list,
+        no302=no302,
+        timeout=int(timeout),
+        output_file=output,
+        clean_output_file=clean_output,
+        resume=resume,
+        scheme=scheme,
+        status_filter=status_filter or None,
+        auto_filter_isp=auto_filter_isp,
+        exclude_locations=exclude_locations,
+        custom_host=custom_host or None,
+        path=path,
+    )
+
     if cidr:
         try:
             cidr_ranges = get_cidr_ranges_from_input(cidr)
         except AttributeError:
             cidr_ranges = cidr
-        from .scanners.direct import CIDRDirectScanner        
-        scanner = CIDRDirectScanner(
-            method_list=method_list,
-            cidr_ranges=cidr_ranges,
-            port_list=port_list,
-            no302=no302,
-            timeout=int(timeout),
-            output_file=output,
-            scheme=scheme
-        )
+        from .scanners.direct import CIDRDirectScanner
+        scanner = CIDRDirectScanner(cidr_ranges=cidr_ranges, **common_kwargs)
     else:
         from .scanners.direct import HostDirectScanner
-        scanner = HostDirectScanner(
-            method_list=method_list,
-            input_file=filename,
-            port_list=port_list,
-            no302=no302,
-            timeout=int(timeout),
-            output_file=output,
-            scheme=scheme
-        )
-    
+        scanner = HostDirectScanner(input_file=filename, **common_kwargs)
+
     return scanner, threads
 
 
@@ -211,7 +273,7 @@ def get_input_proxy():
     filename, cidr = get_host_input()
     if filename is None and cidr is None:
         return None, None
-        
+
     target_url = get_input("Enter target url", default="in1.wstunnel.site", validators="required")
     default_payload = (
         "GET / HTTP/1.1[crlf]"
@@ -219,33 +281,39 @@ def get_input_proxy():
         "Connection: Upgrade[crlf]"
         "Upgrade: websocket[crlf][crlf]"
     )
-    payload = get_input("Enter payload", default=default_payload, validators="required")
+    payload = get_input(
+        "Enter payload",
+        default=default_payload,
+        instruction="(placeholders: [host], [sni], [bug], [crlf])",
+        validators="required",
+    )
     port_list = parse_ports(get_input("Enter port(s)", validators="number", default="80"))
-    output, threads = get_common_inputs(filename)
-    
+    use_tls = get_confirm(" Wrap connection in TLS (for WSS / port 443)?", default=False)
+    timeout = get_input("Enter timeout", validators="number", default="3", instruction="(seconds)")
+    output, threads, clean_output, resume = get_common_inputs(filename)
+
+    common_kwargs = dict(
+        port_list=port_list,
+        target=target_url,
+        payload=payload,
+        output_file=output,
+        clean_output_file=clean_output,
+        resume=resume,
+        timeout=int(timeout),
+        use_tls=use_tls,
+    )
+
     if cidr:
         try:
             cidr_ranges = get_cidr_ranges_from_input(cidr)
         except AttributeError:
             cidr_ranges = cidr
         from .scanners.proxy_check import CIDRProxyScanner
-        scanner = CIDRProxyScanner(
-            cidr_ranges=cidr_ranges,
-            port_list=port_list,
-            target=target_url,
-            payload=payload,
-            output_file=output
-        )
+        scanner = CIDRProxyScanner(cidr_ranges=cidr_ranges, **common_kwargs)
     else:
         from .scanners.proxy_check import HostProxyScanner
-        scanner = HostProxyScanner(
-            input_file=filename,
-            port_list=port_list,
-            target=target_url,
-            payload=payload,
-            output_file=output
-        )
-    
+        scanner = HostProxyScanner(input_file=filename, **common_kwargs)
+
     return scanner, threads
 
 
@@ -253,53 +321,63 @@ def get_input_proxy2():
     filename, cidr = get_host_input()
     if filename is None and cidr is None:
         return None, None
-        
+
     port_list = parse_ports(get_input("Enter port(s)", validators="number", default="80"))
-    output, threads = get_common_inputs(filename)
+    timeout = get_input("Enter timeout", validators="number", default="3", instruction="(seconds)")
+    output, threads, clean_output, resume = get_common_inputs(filename)
     method_list = get_input(
         "Select HTTP method(s)",
         input_type="choice",
-        multiselect=True, 
+        multiselect=True,
         choices=[
             "GET", "HEAD", "POST", "PUT",
             "DELETE", "OPTIONS", "TRACE", "PATCH"
         ],
         transformer=lambda result: ', '.join(result) if isinstance(result, list) else result
     )
-    
+    status_filter = get_input(
+        "Filter status codes",
+        default="",
+        instruction="(e.g. 200,101 or blank for all)",
+        mandatory=False,
+    )
+
     scheme = get_scheme()
     proxy = get_input("Enter proxy", instruction="(proxy:port)", validators="required")
-    
+
     use_auth = get_confirm(" Use proxy authentication?")
     proxy_username = None
     proxy_password = None
-    
+
     if use_auth:
         proxy_username = get_input("Enter proxy username", validators="required")
         proxy_password = get_input("Enter proxy password", validators="required")
-    
+
+    common_kwargs = dict(
+        method_list=method_list,
+        port_list=port_list,
+        timeout=int(timeout),
+        output_file=output,
+        clean_output_file=clean_output,
+        resume=resume,
+        scheme=scheme,
+        status_filter=status_filter or None,
+    )
+
     if cidr:
         try:
             cidr_ranges = get_cidr_ranges_from_input(cidr)
         except AttributeError:
             cidr_ranges = cidr
         from .scanners.proxy_request import CIDRProxy2Scanner
-        scanner = CIDRProxy2Scanner(
-            method_list=method_list,
-            cidr_ranges=cidr_ranges,
-            port_list=port_list,
-            output_file=output,
-            scheme=scheme
-        ).set_proxy(proxy, proxy_username, proxy_password)
+        scanner = CIDRProxy2Scanner(cidr_ranges=cidr_ranges, **common_kwargs).set_proxy(
+            proxy, proxy_username, proxy_password
+        )
     else:
         from .scanners.proxy_request import HostProxy2Scanner
-        scanner = HostProxy2Scanner(
-            method_list=method_list,
-            input_file=filename,
-            port_list=port_list,
-            output_file=output,
-            scheme=scheme
-        ).set_proxy(proxy, proxy_username, proxy_password)
+        scanner = HostProxy2Scanner(input_file=filename, **common_kwargs).set_proxy(
+            proxy, proxy_username, proxy_password
+        )
 
     return scanner, threads
 
@@ -308,30 +386,40 @@ def get_input_ssl():
     filename, cidr = get_host_input()
     if filename is None and cidr is None:
         return None, None
-        
+
+    port_list = parse_ports(get_input("Enter port(s)", validators="number", default="443"))
+    timeout = get_input("Enter timeout", validators="number", default="3", instruction="(seconds)")
+    target_ip = get_input(
+        "Target IP for SNI spoof / CDN test",
+        default="",
+        instruction="(optional: connect to this IP with each host as SNI)",
+        mandatory=False,
+    )
     verify_tls = get_confirm(
         " Only report hosts with a trusted, matching certificate?", default=False)
-    output, threads = get_common_inputs(filename)
-    
+    output, threads, clean_output, resume = get_common_inputs(filename)
+
+    common_kwargs = dict(
+        port_list=port_list,
+        timeout=int(timeout),
+        target_ip=target_ip or None,
+        output_file=output,
+        clean_output_file=clean_output,
+        resume=resume,
+        verify_tls=verify_tls,
+    )
+
     if cidr:
         try:
             cidr_ranges = get_cidr_ranges_from_input(cidr)
         except AttributeError:
             cidr_ranges = cidr
         from .scanners.ssl import CIDRSSLScanner
-        scanner = CIDRSSLScanner(
-            cidr_ranges=cidr_ranges,
-            output_file=output,
-            verify_tls=verify_tls
-        )
+        scanner = CIDRSSLScanner(cidr_ranges=cidr_ranges, **common_kwargs)
     else:
         from .scanners.ssl import HostSSLScanner
-        scanner = HostSSLScanner(
-            input_file=filename,
-            output_file=output,
-            verify_tls=verify_tls
-        )
-    
+        scanner = HostSSLScanner(input_file=filename, **common_kwargs)
+
     return scanner, threads
 
 
@@ -339,42 +427,43 @@ def get_input_ping():
     filename, cidr = get_host_input()
     if filename is None and cidr is None:
         return None, None
-        
+
     port_list = parse_ports(get_input("Enter port(s)", validators="number", default="443"))
-    output, threads = get_common_inputs(filename)
-    
+    timeout = get_input("Enter timeout", validators="number", default="3", instruction="(seconds)")
+    output, threads, clean_output, resume = get_common_inputs(filename)
+
+    common_kwargs = dict(
+        port_list=port_list,
+        timeout=int(timeout),
+        output_file=output,
+        clean_output_file=clean_output,
+        resume=resume,
+    )
+
     if cidr:
         try:
             cidr_ranges = get_cidr_ranges_from_input(cidr)
         except AttributeError:
             cidr_ranges = cidr
         from .scanners.ping import CIDRPingScanner
-        scanner = CIDRPingScanner(
-            port_list=port_list,
-            cidr_ranges=cidr_ranges,
-            output_file=output
-        )
+        scanner = CIDRPingScanner(cidr_ranges=cidr_ranges, **common_kwargs)
     else:
         from .scanners.ping import HostPingScanner
-        scanner = HostPingScanner(
-            input_file=filename,
-            port_list=port_list,
-            output_file=output
-        )
-    
+        scanner = HostPingScanner(input_file=filename, **common_kwargs)
+
     return scanner, threads
 
 
 def get_user_input():
     mode = get_input(
         "Select scanning mode",
-        "choice", 
+        "choice",
         choices=[
             "Direct", "DirectNon302", "ProxyTest",
             "ProxyRoute", "Ping", "SSL"
         ]
     )
-    
+
     input_handlers = {
         'Direct': lambda: get_input_direct(no302=False),
         'DirectNon302': lambda: get_input_direct(no302=True),
@@ -383,7 +472,7 @@ def get_user_input():
         'Ping': get_input_ping,
         'SSL': get_input_ssl
     }
-    
+
     scanner, threads = input_handlers[mode]()
     return scanner, threads
 

@@ -9,10 +9,12 @@ Domain helpers for BugScanX (continuation patch).
                           built-in MULTI_SUFFIXES table otherwise.
 - unique_main_domains():  each main domain only once, first-seen order
 - read_hosts_file():      normalized, de-duplicated host list from a txt file
-- resolve_host():         DNS resolution with a hard timeout - the scanner
-                          can never get stuck on a dead resolver again
+- resolve_host():         IPv4 + IPv6 DNS resolution on a bounded thread pool
+                          with a hard timeout - never spawns unbounded threads
+                          and never freezes on a dead resolver
 """
 
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 import re
 import socket
 import threading
@@ -169,22 +171,48 @@ def unique_main_domains(hosts):
     return domains, skipped
 
 
+_dns_executor = None
+_dns_executor_lock = threading.Lock()
+
+
+def _get_dns_executor():
+    """Bounded thread pool for DNS lookups so scanning thousands of hosts
+    never spawns thousands of OS threads (critical on Termux / Android)."""
+    global _dns_executor
+    if _dns_executor is None:
+        with _dns_executor_lock:
+            if _dns_executor is None:
+                _dns_executor = ThreadPoolExecutor(
+                    max_workers=32,
+                    thread_name_prefix="bugscanx-dns",
+                )
+    return _dns_executor
+
+
+def _lookup_ip(host):
+    """Resolve a hostname to an IPv4 address if available, else IPv6."""
+    infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    if not infos:
+        return None
+    for family, _, _, _, sockaddr in infos:
+        if family == socket.AF_INET:
+            return sockaddr[0]
+    return infos[0][4][0]
+
+
 def resolve_host(host, timeout=4.0):
     """
-    socket.gethostbyname() with a hard timeout.
-    A dead/hung DNS resolver used to freeze worker threads forever - now the
-    worst case is `timeout` seconds and the scan moves on. Returns None when
-    the host does not resolve.
+    IPv4 + IPv6 DNS resolution with a hard timeout on a bounded worker pool.
+    Returns the IP literal immediately if `host` is already an IP.
+    Returns None when the host does not resolve or times out.
     """
-    box = {}
-
-    def _worker():
-        try:
-            box["ip"] = socket.gethostbyname(host)
-        except Exception:
-            pass
-
-    t = threading.Thread(target=_worker, daemon=True)
-    t.start()
-    t.join(timeout)
-    return box.get("ip")
+    if not host:
+        return None
+    if is_ip(host):
+        return host
+    future = _get_dns_executor().submit(_lookup_ip, host)
+    try:
+        return future.result(timeout=timeout)
+    except (FuturesTimeoutError, OSError, Exception):
+        future.cancel()
+        return None
