@@ -350,6 +350,18 @@ def _no_window_flags():
     return getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 
 
+def _port_in_use(host, port):
+    with socket.socket() as sock:
+        sock.settimeout(0.5)
+        return sock.connect_ex((host, port)) == 0
+
+
+def _pick_free_port(host="127.0.0.1"):
+    with socket.socket() as sock:
+        sock.bind((host, 0))
+        return sock.getsockname()[1]
+
+
 def _wait_socks(host, port, proc, timeout=10.0):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -404,12 +416,21 @@ def main(argv=None):
         print(f"[!] no hosts in {args.hosts}")
         return 1
 
+    # If the socks port is taken (e.g. v2rayN is already running on 10808),
+    # our xray would fail to bind and we'd silently test against the OTHER
+    # proxy on that port. Grab a free port instead.
+    socks_port = args.socks_port
+    if _port_in_use("127.0.0.1", socks_port):
+        new_port = _pick_free_port()
+        print(f"[!] port {socks_port} already in use (v2rayN running?) - using port {new_port}")
+        socks_port = new_port
+
     # Optional: reuse the exact full config exported from the working app.
     template = None
     if args.template:
         template = load_template(args.template)
         build_from_template(  # sanity check up front, not mid-scan
-            template, base["sni"] or "example.com", args.socks_port
+            template, base["sni"] or "example.com", socks_port
         )
 
     # Decide how to accept the (spoofed) TLS certificate. Their template uses
@@ -419,7 +440,7 @@ def main(argv=None):
     cert_pin = None
     if template is None and base["security"] == "tls" and base["allowInsecure"]:
         insecure = "allowInsecure"
-        if not xray_supports_allow_insecure(args.xray, base, args.socks_port):
+        if not xray_supports_allow_insecure(args.xray, base, socks_port):
             insecure = "pin"
             cert_pin = (args.pin or "").strip() or None
             if not cert_pin:
@@ -440,10 +461,10 @@ def main(argv=None):
         proc = None
         try:
             if template is not None:
-                config = build_from_template(template, host, args.socks_port)
+                config = build_from_template(template, host, socks_port)
             else:
                 config = build_xray_config(
-                    base, host, args.socks_port, insecure=insecure, cert_pin=cert_pin
+                    base, host, socks_port, insecure=insecure, cert_pin=cert_pin
                 )
             if args.debug:
                 config["log"]["loglevel"] = "info"
@@ -463,10 +484,10 @@ def main(argv=None):
                 stderr=None if args.debug else subprocess.DEVNULL,
                 creationflags=0 if args.debug else _no_window_flags(),
             )
-            _wait_socks("127.0.0.1", args.socks_port, proc)
+            _wait_socks("127.0.0.1", socks_port, proc)
 
             total_bytes, elapsed = download_through(
-                args.url, "127.0.0.1", args.socks_port, args.max_bytes, args.max_seconds
+                args.url, "127.0.0.1", socks_port, args.max_bytes, args.max_seconds
             )
         except Exception as exc:  # noqa: BLE001 - report and continue to next host
             print(f"[{index}/{len(hosts)}] {host}  ERROR: {exc}")
