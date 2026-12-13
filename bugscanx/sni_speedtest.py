@@ -143,6 +143,55 @@ def build_xray_config(base, host, socks_port, socks_host="127.0.0.1",
     }
 
 
+def load_template(path):
+    """Load a full xray client config exported from v2rayN/NekoBox."""
+    with open(path, "r", encoding="utf-8-sig") as fh:
+        return json.load(fh)
+
+
+def build_from_template(template, host, socks_port, socks_host="127.0.0.1"):
+    """Patch an exported full xray config: swap only the SNI to `host`.
+
+    The whole point of --template: the app already proved this exact config
+    works, so we reuse it verbatim and only replace the TLS/reality
+    serverName per host. The local socks inbound is pointed at socks_port.
+    """
+    cfg = json.loads(json.dumps(template))  # deep copy via json round-trip
+
+    patched = False
+    for outbound in cfg.get("outbounds", []):
+        if outbound.get("protocol") not in ("vless", "vmess", "trojan"):
+            continue
+        stream = outbound.get("streamSettings") or {}
+        for key in ("tlsSettings", "realitySettings"):
+            settings = stream.get(key)
+            if isinstance(settings, dict):
+                settings["serverName"] = host
+                patched = True
+    if not patched:
+        raise ValueError(
+            "template has no vless/vmess/trojan outbound with tlsSettings/realitySettings"
+        )
+
+    inbounds = cfg.setdefault("inbounds", [])
+    for inbound in inbounds:
+        if inbound.get("protocol") == "socks":
+            inbound["listen"] = socks_host
+            inbound["port"] = int(socks_port)
+            break
+    else:
+        inbounds.insert(0, {
+            "tag": "socks-in",
+            "listen": socks_host,
+            "port": int(socks_port),
+            "protocol": "socks",
+            "settings": {"auth": "noauth", "udp": False, "userLevel": 0},
+        })
+
+    cfg["log"] = {"loglevel": "warning"}
+    return cfg
+
+
 def fetch_cert_pin(host, port, sni=None, timeout=10):
     """Return the SHA256 hex of the server's leaf certificate.
 
@@ -320,6 +369,10 @@ def main(argv=None):
         description="SNI speed test over a VLESS tunnel (keeps hosts >= min speed)."
     )
     parser.add_argument("--config", required=True, help="vless:// share URL (the template)")
+    parser.add_argument("--template", default="",
+                        help="full xray client config (JSON) exported from v2rayN; "
+                             "if given, only the SNI is swapped per host - everything "
+                             "else stays exactly as the working app config")
     parser.add_argument("--hosts", required=True, help="file with one host per line")
     parser.add_argument("--url", default=DEFAULT_TEST_URL, help="test download URL")
     parser.add_argument("--min-mbps", type=float, default=DEFAULT_MIN_MBPS)
@@ -339,12 +392,20 @@ def main(argv=None):
         print(f"[!] no hosts in {args.hosts}")
         return 1
 
+    # Optional: reuse the exact full config exported from the working app.
+    template = None
+    if args.template:
+        template = load_template(args.template)
+        build_from_template(  # sanity check up front, not mid-scan
+            template, base["sni"] or "example.com", args.socks_port
+        )
+
     # Decide how to accept the (spoofed) TLS certificate. Their template uses
     # allowInsecure=1; new Xray builds removed that field, so switch to a
     # pinned cert hash in that case.
     insecure = "verify"
     cert_pin = None
-    if base["security"] == "tls" and base["allowInsecure"]:
+    if template is None and base["security"] == "tls" and base["allowInsecure"]:
         insecure = "allowInsecure"
         if not xray_supports_allow_insecure(args.xray, base, args.socks_port):
             insecure = "pin"
@@ -358,28 +419,37 @@ def main(argv=None):
 
     print(f"[*] {len(hosts)} host(s), min {args.min_mbps} Mbps, test URL: {args.url}")
     print(f"[*] server {base['address']}:{base['port']}  (SNI template: {base.get('sni') or '-'})")
+    if template is not None:
+        print(f"[*] using exported app config as template: {args.template}")
 
     results = []
     for index, host in enumerate(hosts, 1):
         cfg_path = None
         proc = None
         try:
-            config = build_xray_config(
-                base, host, args.socks_port, insecure=insecure, cert_pin=cert_pin
-            )
+            if template is not None:
+                config = build_from_template(template, host, args.socks_port)
+            else:
+                config = build_xray_config(
+                    base, host, args.socks_port, insecure=insecure, cert_pin=cert_pin
+                )
             if args.debug:
                 config["log"]["loglevel"] = "info"
             with tempfile.NamedTemporaryFile(
-                "w", suffix=".json", delete=False, encoding="utf-8"
+                "w", suffix=".json", delete=False, encoding="utf-8", prefix="bugscanx_sni_"
             ) as fh:
                 json.dump(config, fh)
                 cfg_path = fh.name
+            if args.debug:
+                print(f"    [debug] xray config: {cfg_path}")
 
             proc = subprocess.Popen(
                 [args.xray, "run", "-c", cfg_path],
+                # In debug mode xray must inherit the console, so no
+                # CREATE_NO_WINDOW (that flag detaches stdio on Windows).
                 stdout=None if args.debug else subprocess.DEVNULL,
                 stderr=None if args.debug else subprocess.DEVNULL,
-                creationflags=_no_window_flags(),
+                creationflags=0 if args.debug else _no_window_flags(),
             )
             _wait_socks("127.0.0.1", args.socks_port, proc)
 
@@ -392,7 +462,7 @@ def main(argv=None):
             continue
         finally:
             _stop(proc) if proc else None
-            if cfg_path:
+            if cfg_path and not args.debug:  # keep configs around in debug mode
                 try:
                     os.remove(cfg_path)
                 except OSError:

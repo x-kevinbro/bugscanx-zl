@@ -90,6 +90,9 @@ bugscanx-sni \
 - Results: `fast_hosts.txt` (hosts ≥ threshold, fastest first) and `sni_speedtest_results.csv` (all speeds).
 - TLS: when the template uses `allowInsecure=1` and the local Xray no longer supports that field, the script automatically fetches the VPS certificate and uses `pinnedPeerCertSha256` instead.
 - Requires a local `xray` binary on your `PATH` (point at it with `--xray /path/to/xray.exe`).
+- `--template full.json` reuses the **exact full client config exported from v2rayN** (right-click the server → export full config, paste it into a `.json` file) and only swaps the SNI per host. This is the most reliable mode, because nothing about the working app config is re-invented.
+- `--debug` shows xray's own logs and keeps the generated config files (paths are printed), which is what you want when a host that works in the app shows 0 Mbps here.
+- A host showing `0.00 Mbps` usually means the ISP resets/blocks the tunnel when that SNI is used - exactly what the scan is looking for. Internal-looking hosts (`*.corp.*`, `*.internal.*`) almost always do this. Always sanity-check with a host you know works in the app (e.g. `echo aka.ms > one.txt`) before scanning a big list.
 
 ## ⚙️ Environment variables
 
