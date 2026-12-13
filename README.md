@@ -24,6 +24,7 @@
 - **ProxyTest**: Custom payloads (e.g. websocket upgrade); `101` responses are detected even when the connection stays open.
 - **ProxyRoute**: Requests through your own HTTP proxy, with optional authentication.
 - **Ping**: TCP connectivity check (IPv4 and IPv6).
+- **SpeedTest**: Downloads a bounded slice of each host and keeps only the hosts above a minimum real speed (default 2 Mbps), so a big domain list can be trimmed to hosts fast enough to tunnel through.
 - **Auto subdomain expansion**: Pick a hosts file and it finds subdomains of each main domain first (each domain once, public-suffix aware), then scans the merged list.
 - End-of-scan summary of failed checks (timeouts, refused, DNS, TLS…), so a broken connection never looks like "no results".
 

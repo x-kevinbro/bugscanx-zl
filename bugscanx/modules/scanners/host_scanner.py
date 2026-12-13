@@ -454,13 +454,73 @@ def get_input_ping():
     return scanner, threads
 
 
+def get_input_speedtest():
+    filename, cidr = get_host_input()
+    if not filename:
+        if cidr:
+            print("[yellow] Speed test needs a host file, not CIDR ranges.[/yellow]")
+        return None, None
+
+    port_list = parse_ports(get_input("Enter port(s)", validators="number", default="443"))
+    scheme = get_scheme()
+    timeout = get_input("Enter timeout", validators="number", default="3", instruction="(seconds)")
+    min_speed = get_input(
+        "Minimum download speed (Mbps)",
+        validators="number",
+        default="2",
+        instruction="(report hosts faster than this)",
+    )
+    threads = get_input("Enter threads", validators="number", default="10")
+
+    default_filename = "speedtest_results.txt"
+    while True:
+        output = get_input("Enter output filename", default=default_filename)
+        error = check_output_path(output, input_files=[filename])
+        if not error:
+            break
+        print(f"[bold red] {error}[/bold red]")
+
+    clean_path = derive_clean_output_path(output)
+    save_clean = get_confirm(
+        f" Save clean hosts-only list ({clean_path})?",
+        default=True,
+    )
+    clean_output = clean_path if save_clean else None
+
+    resume_path = f"{output}.resume"
+    resume = True
+    if os.path.isfile(resume_path):
+        use_resume = get_confirm(
+            f" Previous scan checkpoint found ({resume_path}). Resume where it left off?",
+            default=True,
+        )
+        if not use_resume:
+            try:
+                os.remove(resume_path)
+            except OSError:
+                pass
+
+    from .scanners.speedtest import HostSpeedTestScanner
+    scanner = HostSpeedTestScanner(
+        input_file=filename,
+        port_list=port_list,
+        scheme=scheme,
+        timeout=int(timeout),
+        min_speed=float(min_speed),
+        output_file=output,
+        clean_output_file=clean_output,
+        resume=resume,
+    )
+    return scanner, threads
+
+
 def get_user_input():
     mode = get_input(
         "Select scanning mode",
         "choice",
         choices=[
             "Direct", "DirectNon302", "ProxyTest",
-            "ProxyRoute", "Ping", "SSL"
+            "ProxyRoute", "Ping", "SSL", "SpeedTest"
         ]
     )
 
@@ -470,7 +530,8 @@ def get_user_input():
         'ProxyTest': get_input_proxy,
         'ProxyRoute': get_input_proxy2,
         'Ping': get_input_ping,
-        'SSL': get_input_ssl
+        'SSL': get_input_ssl,
+        'SpeedTest': get_input_speedtest
     }
 
     scanner, threads = input_handlers[mode]()
