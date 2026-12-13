@@ -325,12 +325,24 @@ def download_through(url, socks_host, socks_port, max_bytes, max_seconds, timeou
 
 
 def read_hosts(path):
+    # PowerShell's `echo > hosts.txt` writes UTF-16, so sniff the encoding.
+    with open(path, "rb") as f:
+        raw = f.read()
+    text = None
+    for encoding in ("utf-8-sig", "utf-16"):
+        try:
+            text = raw.decode(encoding)
+            break
+        except UnicodeDecodeError:
+            continue
+    if text is None:
+        text = raw.decode("utf-8", errors="replace")
+
     hosts = []
-    with open(path, "r", encoding="utf-8") as f:
-        for line in f:
-            host = line.strip()
-            if host and not host.startswith(("#", "*")):
-                hosts.append(host)
+    for line in text.splitlines():
+        host = line.strip()
+        if host and not host.startswith(("#", "*")):
+            hosts.append(host)
     return hosts
 
 
