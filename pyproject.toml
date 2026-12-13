@@ -49,7 +49,6 @@ Upstream = "https://github.com/FreeNetLabs/bugscanx"
 bugscanx = "bugscanx.main:main"
 bugscan-x = "bugscanx.main:main"
 bx = "bugscanx.main:main"
-bugscanx-sni = "bugscanx.sni_speedtest:main"
 
 [build-system]
 requires = ["setuptools", "wheel"]

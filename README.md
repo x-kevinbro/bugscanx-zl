@@ -74,26 +74,6 @@ bugscanx      # or: bugscan-x, bx
 
 **Updating**: use menu **9 UPDATE**. It updates from this repository only (`git pull` in a clone, otherwise `pip install git+…`). While the repository is private, set `GITHUB_TOKEN` so the version check can read it.
 
-## 🚀 SNI Speed Test (`bugscanx-sni`)
-
-Given a VLESS share URL and a host list, this swaps the tunnel SNI to each host in turn, starts a local Xray client, downloads a test file through the tunnel and keeps only the hosts faster than a minimum speed.
-
-```bash
-bugscanx-sni \
-  --config "vless://UUID@x.uploadfile.zip:443?encryption=none&security=tls&sni=aka.ms&alpn=h2,http/1.1&fp=chrome&allowInsecure=1&type=tcp&headerType=none#name" \
-  --hosts hosts.txt \
-  --url http://YOUR_VPS_IP:8080/test.bin \
-  --min-mbps 2
-```
-
-- `--url` is the file to download through the tunnel. For the most accurate VPS→local reading, host a file on your VPS (for example `dd if=/dev/zero of=test.bin bs=1M count=10` then `python3 -m http.server 8080`), otherwise a public file works too.
-- Results: `fast_hosts.txt` (hosts ≥ threshold, fastest first) and `sni_speedtest_results.csv` (all speeds).
-- TLS: when the template uses `allowInsecure=1` and the local Xray no longer supports that field, the script automatically fetches the VPS certificate and uses `pinnedPeerCertSha256` instead.
-- Requires a local `xray` binary on your `PATH` (point at it with `--xray /path/to/xray.exe`).
-- `--template full.json` reuses the **exact full client config exported from v2rayN** (right-click the server → export full config, paste it into a `.json` file) and only swaps the SNI per host. This is the most reliable mode, because nothing about the working app config is re-invented.
-- `--debug` shows xray's own logs and keeps the generated config files (paths are printed), which is what you want when a host that works in the app shows 0 Mbps here.
-- A host showing `0.00 Mbps` usually means the ISP resets/blocks the tunnel when that SNI is used - exactly what the scan is looking for. Internal-looking hosts (`*.corp.*`, `*.internal.*`) almost always do this. Always sanity-check with a host you know works in the app (e.g. `echo aka.ms > one.txt`) before scanning a big list.
-
 ## ⚙️ Environment variables
 
 | Variable | Effect |
