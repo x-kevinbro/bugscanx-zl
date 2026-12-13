@@ -130,7 +130,7 @@ def build_xray_config(base, host, socks_port, socks_host="127.0.0.1",
                                 {
                                     "id": base["id"],
                                     "encryption": base["encryption"],
-                                    "flow": base["flow"],
+                                    **({"flow": base["flow"]} if base["flow"] else {}),
                                 }
                             ],
                         }
@@ -324,6 +324,7 @@ def main(argv=None):
     parser.add_argument("--url", default=DEFAULT_TEST_URL, help="test download URL")
     parser.add_argument("--min-mbps", type=float, default=DEFAULT_MIN_MBPS)
     parser.add_argument("--xray", default="xray", help="path/name of the xray binary")
+    parser.add_argument("--debug", action="store_true", help="show xray's own logs (handy when a host fails)")
     parser.add_argument("--pin", default="", help="cert SHA256 for pinnedPeerCertSha256 (auto-fetched if omitted)")
     parser.add_argument("--socks-port", type=int, default=DEFAULT_SOCKS_PORT)
     parser.add_argument("--max-seconds", type=float, default=DEFAULT_MAX_SECONDS)
@@ -366,6 +367,8 @@ def main(argv=None):
             config = build_xray_config(
                 base, host, args.socks_port, insecure=insecure, cert_pin=cert_pin
             )
+            if args.debug:
+                config["log"]["loglevel"] = "info"
             with tempfile.NamedTemporaryFile(
                 "w", suffix=".json", delete=False, encoding="utf-8"
             ) as fh:
@@ -374,8 +377,8 @@ def main(argv=None):
 
             proc = subprocess.Popen(
                 [args.xray, "run", "-c", cfg_path],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                stdout=None if args.debug else subprocess.DEVNULL,
+                stderr=None if args.debug else subprocess.DEVNULL,
                 creationflags=_no_window_flags(),
             )
             _wait_socks("127.0.0.1", args.socks_port, proc)
